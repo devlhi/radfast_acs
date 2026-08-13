@@ -495,11 +495,32 @@ function updateVpnRoute(payload, cb) {
         lan_subnet: payload.lan_subnet || '',
         ont_ip: payload.ont_ip || '',
     };
+    provisionVpnPost('/api/provision/vpn/route', bodyObj, cb);
+}
+
+// Pasang ulang static route existing ke kernel tanpa mengubah data tersimpan.
+// Dipakai tombol "Sync Static" untuk peer lama yang route-nya hilang/gagal terpasang.
+function syncVpnRoute(payload, cb) {
+    if (!RADFAST_ADMIN_API_KEY) {
+        cb(new Error('Konfigurasi VPN belum lengkap di server'), null);
+        return;
+    }
+    var bodyObj = {
+        type: payload.type === 'wireguard' ? 'wireguard' : 'l2tp',
+        name: payload.name,
+        instance: RADFAST_INSTANCE_NAME || undefined,
+    };
+    provisionVpnPost('/api/provision/vpn/sync-route', bodyObj, cb);
+}
+
+// POST JSON ke provisioning API RadFast Admin dengan X-API-Key.
+// Tidak meneruskan cookie/session browser; instance dipaksa dari env proxy.
+function provisionVpnPost(pathname, bodyObj, cb) {
     var bodyStr = JSON.stringify(bodyObj);
 
     var target;
     try {
-        target = new URL(RADFAST_ADMIN_URL + '/api/provision/vpn/route');
+        target = new URL(RADFAST_ADMIN_URL + pathname);
     } catch (e) {
         cb(new Error('Konfigurasi VPN tidak valid di server'), null);
         return;
@@ -1219,10 +1240,13 @@ const NAV_INJECT = String.raw`<script>
 
     var body=document.createElement('div'); body.style.cssText='padding:16px;overflow:auto;';
     body.innerHTML='<div id="rf-vpn-msg" style="display:none;padding:8px 10px;border-radius:3px;margin-bottom:10px;font-size:13px"></div>'+
-      '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px">'+
-        '<div style="font-size:13px;color:#444">Status tunnel dan koneksi per akun VPN instance ini. Aksi yang tersedia: atur static route.</div>'+
-        '<button id="rf-vpn-refresh" class="rf-btn" style="background:#16a085;color:#fff;border:none;border-radius:3px;padding:7px 14px;cursor:pointer;font-size:13px;font-weight:bold">\u21BB Refresh</button>'+
-      '</div>'+ 
+      '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px">'+
+        '<div style="font-size:13px;color:#444">Status tunnel dan koneksi per akun VPN instance ini. Atur atau pasang ulang static route.</div>'+
+        '<div style="display:flex;gap:6px;flex-shrink:0">'+
+          '<button id="rf-vpn-sync-all" class="rf-btn" style="background:#e67e22;color:#fff;border:none;border-radius:3px;padding:7px 14px;cursor:pointer;font-size:13px;font-weight:bold">\u21BB Sync Semua</button>'+
+          '<button id="rf-vpn-refresh" class="rf-btn" style="background:#16a085;color:#fff;border:none;border-radius:3px;padding:7px 14px;cursor:pointer;font-size:13px;font-weight:bold">\u21BB Refresh</button>'+
+        '</div>'+
+      '</div>'+
       '<div id="rf-vpn-token-wrap" style="display:none;margin-bottom:10px">'+
         '<label style="display:block;font-size:12px;font-weight:bold;color:#555;margin-bottom:4px">Token Admin (kalau session belum terbaca)</label>'+
         '<input id="rf-vpn-token" type="password" autocomplete="new-password" placeholder="Isi token admin" style="width:100%;box-sizing:border-box;border:1px solid #ddd;border-radius:4px;padding:8px">'+
@@ -1235,6 +1259,8 @@ const NAV_INJECT = String.raw`<script>
     var tokenWrap=body.querySelector('#rf-vpn-token-wrap');
     var listEl=body.querySelector('#rf-vpn-body');
     var refresh=body.querySelector('#rf-vpn-refresh');
+    var syncAll=body.querySelector('#rf-vpn-sync-all');
+    var currentRoutes=[];
 
     function badge(reachable,tunnel,hasOnt){
       if(tunnel!=='up') return '<span style="display:inline-block;padding:2px 8px;border-radius:10px;background:#eee;color:#777;font-size:11px;font-weight:bold">tunnel down</span>';
@@ -1262,6 +1288,10 @@ const NAV_INJECT = String.raw`<script>
           '<td style="padding:7px 8px;text-align:right">'+
             '<button class="rf-route-btn" data-kind="'+k+'" data-name="'+esc(rawName)+'" data-subnet="'+esc(it.lan_subnet||'')+'" data-ip="'+esc(it.ont_ip||'')+'" '+
               'style="background:#2980b9;color:#fff;border:none;border-radius:3px;padding:5px 10px;cursor:pointer;font-size:12px;font-weight:bold">Atur Route</button>'+
+            (it.lan_subnet
+              ? ' <button class="rf-sync-btn" data-kind="'+k+'" data-name="'+esc(rawName)+'" '+
+                'style="background:#16a085;color:#fff;border:none;border-radius:3px;padding:5px 10px;cursor:pointer;font-size:12px;font-weight:bold" title="Pasang ulang route ke server">↻ Sync Static</button>'
+              : '')+
           '</td>'+
         '</tr>';
       }).join('');
@@ -1294,9 +1324,39 @@ const NAV_INJECT = String.raw`<script>
             if(d.error && /Unauthorized/i.test(d.error)) tokenWrap.style.display='block';
             apiMsg(msg,'er',d.error||'Gagal menyimpan static route'); return;
           }
-          apiMsg(msg,'ok','Static route diperbarui.'); load();
+          apiMsg(msg,'ok',(d.result&&d.result.message)||d.message||'Static route diperbarui.'); load();
         })
         .catch(function(){ apiMsg(msg,'er','Gagal koneksi ke server.'); });
+    }
+    function syncRoute(kind,name,quiet){
+      var payload={ type:kind, name:name, token:(token&&token.value)||'' };
+      if(!quiet) apiMsg(msg,'ok','Menyinkronkan static route "'+name+'"...');
+      return fetch('/__admin/api/vpn-sync-route',{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)})
+        .then(function(r){return r.json();})
+        .then(function(d){
+          if(!d.ok){
+            if(d.error && /Unauthorized/i.test(d.error)) tokenWrap.style.display='block';
+            throw new Error(d.error||'Gagal sinkronkan static route');
+          }
+          if(!quiet) apiMsg(msg,'ok',(d.result&&d.result.message)||d.message||'Static route berhasil disinkronkan.');
+          return d;
+        });
+    }
+    function syncAllRoutes(){
+      if(!currentRoutes.length){ apiMsg(msg,'er','Tidak ada static route untuk disinkronkan.'); return; }
+      syncAll.disabled=true;
+      apiMsg(msg,'ok','Menyinkronkan '+currentRoutes.length+' static route...');
+      var succeeded=0, failed=[];
+      currentRoutes.reduce(function(chain,item){
+        return chain.then(function(){
+          return syncRoute(item.type,item.name,true).then(function(){ succeeded++; }).catch(function(e){ failed.push(item.name+': '+e.message); });
+        });
+      },Promise.resolve()).then(function(){
+        syncAll.disabled=false;
+        if(failed.length){ apiMsg(msg,'er',succeeded+' route berhasil, '+failed.length+' gagal. '+failed.join(' | ')); }
+        else { apiMsg(msg,'ok',succeeded+' static route berhasil disinkronkan.'); }
+        load();
+      });
     }
     function render(d){
       if(!d.ok){
@@ -1305,6 +1365,10 @@ const NAV_INJECT = String.raw`<script>
       }
       msg.style.display='none';
       var l2tp=d.l2tp||[], wg=d.wireguard||[];
+      currentRoutes=[];
+      l2tp.forEach(function(it){ if(it.lan_subnet) currentRoutes.push({type:'l2tp',name:it.username}); });
+      wg.forEach(function(it){ if(it.lan_subnet) currentRoutes.push({type:'wireguard',name:it.name}); });
+      syncAll.disabled=!currentRoutes.length;
       if(!l2tp.length && !wg.length){ listEl.innerHTML='<div style="padding:14px;color:#999;text-align:center">Belum ada akun VPN terdaftar untuk instance ini.</div>'; return; }
       listEl.innerHTML=table('L2TP',l2tp,'L2TP')+table('WireGuard',wg,'WireGuard');
       var btns=listEl.querySelectorAll('.rf-route-btn');
@@ -1315,6 +1379,18 @@ const NAV_INJECT = String.raw`<script>
           openRoute(t.getAttribute('data-kind'),t.getAttribute('data-name'),t.getAttribute('data-subnet'),t.getAttribute('data-ip'));
         });
       }
+      var syncBtns=listEl.querySelectorAll('.rf-sync-btn');
+      for(var j=0;j<syncBtns.length;j++){
+        syncBtns[j].addEventListener('click',function(e){
+          e.preventDefault();
+          var t=e.currentTarget;
+          t.disabled=true;
+          syncRoute(t.getAttribute('data-kind'),t.getAttribute('data-name'),false)
+            .then(load)
+            .catch(function(err){ apiMsg(msg,'er',err.message||'Gagal sinkronkan static route.'); })
+            .finally(function(){ t.disabled=false; });
+        });
+      }
     }
     function load(){
       listEl.innerHTML='<div style="padding:14px;color:#888;text-align:center">Memuat...</div>';
@@ -1323,6 +1399,7 @@ const NAV_INJECT = String.raw`<script>
         .catch(function(){ listEl.innerHTML=''; apiMsg(msg,'er','Gagal koneksi ke server.'); });
     }
     refresh.addEventListener('click',function(e){ e.preventDefault(); load(); });
+    syncAll.addEventListener('click',function(e){ e.preventDefault(); syncAllRoutes(); });
 
     bd._rfLoad=load;
     _vpnModal=bd;
@@ -2028,6 +2105,71 @@ const server = http.createServer((req, res) => {
                 });
             } catch(e) {
                 auditLog('VPN-REQ', ip, 'Request update route VPN tidak valid');
+                sendSecure(res, 400, 'application/json', JSON.stringify({ ok: false, error: 'Request tidak valid' }));
+            }
+        });
+        return;
+    }
+
+    // ── Admin API: sync static route VPN existing (server-to-server) ─
+    // Pasang ulang route yang sudah tersimpan ke kernel. Tidak mengubah data.
+    if (url === '/__admin/api/vpn-sync-route' && req.method === 'POST') {
+        let raw = '';
+        req.on('data', c => { raw += c; if (raw.length > 4096) req.destroy(); });
+        req.on('end', () => {
+            try {
+                const data = JSON.parse(raw || '{}');
+                const token = String(data.token || '').trim();
+                const authedBySession = isGenieSession(req);
+                const authedByToken = ADMIN_TOKEN && token === ADMIN_TOKEN;
+                if (!authedBySession && !authedByToken) {
+                    auditLog('VPN-AUTH', ip, 'Gagal sync route VPN (session/token tidak valid)');
+                    sendSecure(res, 401, 'application/json', JSON.stringify({ ok: false, error: 'Unauthorized (session/token)' }));
+                    return;
+                }
+                if (!RADFAST_ADMIN_API_KEY) {
+                    auditLog('VPN-CONF', ip, 'Gagal sync route VPN (konfigurasi server belum lengkap)');
+                    sendSecure(res, 503, 'application/json', JSON.stringify({ ok: false, error: 'Pengaturan static route belum dikonfigurasi di server.' }));
+                    return;
+                }
+                const type = String(data.type || 'l2tp').trim().toLowerCase() === 'wireguard' ? 'wireguard' : 'l2tp';
+                const name = String(data.name || '').trim();
+
+                if (type === 'wireguard') {
+                    if (!/^[a-z][a-z0-9-]{0,40}$/.test(name)) {
+                        auditLog('VPN-SYNC', ip, `Validasi gagal sync route VPN type=${type} name=${name || '-'} (nama peer tidak valid)`);
+                        sendSecure(res, 400, 'application/json', JSON.stringify({ ok: false, error: 'Nama peer tidak valid.' }));
+                        return;
+                    }
+                } else {
+                    if (!/^[a-zA-Z0-9_.-]{1,64}$/.test(name)) {
+                        auditLog('VPN-SYNC', ip, `Validasi gagal sync route VPN type=${type} name=${name || '-'} (username tidak valid)`);
+                        sendSecure(res, 400, 'application/json', JSON.stringify({ ok: false, error: 'Username tidak valid.' }));
+                        return;
+                    }
+                }
+
+                const payload = { type: type, name: name };
+                syncVpnRoute(payload, (err, result) => {
+                    if (err || !result) {
+                        auditLog('VPN-SYNC', ip, `Gagal sync route VPN instance=${RADFAST_INSTANCE_NAME || '-'} type=${type} name=${name} (${err ? err.message : 'no result'})`);
+                        sendSecure(res, 502, 'application/json', JSON.stringify({ ok: false, error: 'Gagal menghubungi server untuk sync static route.' }));
+                        return;
+                    }
+                    if (result.statusCode >= 200 && result.statusCode < 300) {
+                        auditLog('VPN-SYNC', ip, `Route VPN disinkronkan instance=${RADFAST_INSTANCE_NAME || '-'} type=${type} name=${name}`);
+                        sendSecure(res, 200, 'application/json', JSON.stringify({ ok: true, result: result.body || {} }));
+                        return;
+                    }
+                    let emsg = 'Gagal sinkronkan static route.';
+                    if (result.body && typeof result.body === 'object') {
+                        emsg = result.body.message || (Array.isArray(result.body.errors) && result.body.errors.length ? 'Input tidak valid.' : emsg);
+                    }
+                    auditLog('VPN-SYNC', ip, `Sync route VPN ditolak instance=${RADFAST_INSTANCE_NAME || '-'} type=${type} name=${name} status=${result.statusCode} msg=${emsg}`);
+                    sendSecure(res, (result.statusCode === 404 ? 404 : (result.statusCode >= 500 ? 502 : 400)), 'application/json', JSON.stringify({ ok: false, error: emsg }));
+                });
+            } catch(e) {
+                auditLog('VPN-REQ', ip, 'Request sync route VPN tidak valid');
                 sendSecure(res, 400, 'application/json', JSON.stringify({ ok: false, error: 'Request tidak valid' }));
             }
         });
